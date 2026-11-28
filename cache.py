@@ -214,20 +214,35 @@ class Library:
         self.slots = asyncio.Semaphore(8)
         self.assets: dict[str, Asset] = {}
         self.resolving: dict[tuple[SongPlatform, str], asyncio.Task[Entry | None]] = {}
-        self.artwork = Artwork(client)
+        self.artwork = Artwork(client, self.index)
         for entry in self.index.completed():
             self.artwork.enqueue(entry)
 
     def complete_file(self, entry: Entry) -> Entry | None:
-        if not entry.path.is_file() or entry.playback_path.stat().st_size != entry.size:
+        if entry.pending_artwork is not None:
+            try:
+                self.artwork.publish(entry, entry.pending_artwork)
+            except (OSError, SQLAlchemyError) as error:
+                log.warning(
+                    "Could not publish artwork for %s (%s)",
+                    entry.token,
+                    type(error).__name__,
+                )
+            entry = self.index.by_token(entry.token)
+            if entry is None:
+                return None
+        candidate = replace(entry, complete=True)
+        if (
+            not candidate.path.is_file()
+            or candidate.playback_path.stat().st_size != entry.size
+        ):
             return None
         if not entry.complete:
             if self.index.spans(entry.token) != [(0, entry.size)]:
                 return None
             self.index.finish(entry)
-            entry = replace(entry, complete=True)
-            self.artwork.enqueue(entry)
-        return entry
+            self.artwork.enqueue(candidate)
+        return candidate
 
     async def prepare(
         self, platform: SongPlatform, song_id: str, previous: Entry | None
@@ -304,7 +319,16 @@ class Library:
         if entry is not None and entry.track.extension in EMBED_FORMATS:
             complete = self.complete_file(entry)
             if complete is not None:
-                return complete
+                self.artwork.enqueue(complete)
+                if (
+                    self.config.realtime_playback
+                    or complete.artwork_checked
+                    or complete.legacy_stream.is_file()
+                ):
+                    return complete
+                return None
+            if entry.pending_artwork is not None:
+                return None
             asset = self.assets.get(entry.token)
             if asset and asset.error is None:
                 return entry if self.config.realtime_playback else None
@@ -320,7 +344,7 @@ class Library:
 
     def get_audio(self, token: str) -> tuple[Entry, Asset | None] | None:
         asset = self.assets.get(token)
-        if asset and self.config.realtime_playback:
+        if asset and not asset.entry.complete and self.config.realtime_playback:
             return asset.entry, asset
         entry = self.index.by_token(token)
         if (

@@ -7,10 +7,12 @@ import httpx
 from fastapi import APIRouter, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
 
 from cache import CHUNK, Library
 from config import Config
 from contracts import PlaybackRequest, PlaybackResponse
+from index import file_revision
 from media import SourceError
 
 BYTE_RANGE = re.compile(r"bytes=([0-9]{0,19})-([0-9]{0,19})", re.I)
@@ -62,7 +64,7 @@ def create_app(
         allow_methods=["*"],
         allow_private_network=True,
         allow_headers=["*"],
-        expose_headers=["Accept-Ranges", "Content-Range"],
+        expose_headers=["Accept-Ranges", "Content-Range", "ETag"],
     )
 
     routes = APIRouter(prefix=config.prefix)
@@ -78,6 +80,14 @@ def create_app(
         entry = await library.lookup(body.platform, str(body.id))
         if entry is None:
             return {"use_local": False}
+        resource = library.get_audio(entry.token)
+        if resource is None:
+            return {"use_local": False}
+        entry, _ = resource
+        try:
+            revision = file_revision(entry.playback_path.stat())
+        except FileNotFoundError:
+            return {"use_local": False}
         quality = {
             "level": entry.track.level,
             "label": entry.track.label,
@@ -90,7 +100,7 @@ def create_app(
             "url": str(
                 request.url_for(
                     "library_audio", token=entry.token, extension=entry.track.extension
-                )
+                ).include_query_params(v=revision)
             ),
             "quality": quality,
         }
@@ -110,15 +120,26 @@ def create_app(
         if resource is None or resource[0].track.extension != extension:
             raise HTTPException(404, "Audio not found")
         entry, asset = resource
+        path = entry.playback_path
+        try:
+            revision = file_revision(path.stat())
+        except FileNotFoundError as error:
+            raise HTTPException(404, "Audio not found") from error
+        etag = f'"{entry.token}-{revision}"'
+        requested_revision = request.query_params.get("v")
+        stale = (
+            requested_revision != revision
+            if requested_revision is not None
+            else entry.artwork_changed
+        )
         headers = {
             "Accept-Ranges": "bytes",
             "Cache-Control": "private, no-store",
             "Content-Type": entry.content_type,
+            "ETag": etag,
         }
-        if entry.etag:
-            headers["ETag"] = entry.etag
         if request.method == "HEAD" or (
-            if_range is not None and if_range != entry.etag
+            stale if if_range is None else if_range != etag
         ):
             range_header = None
         try:
@@ -133,33 +154,42 @@ def create_app(
         if request.method == "HEAD":
             return Response(status_code=status, headers=headers)
 
-        # Check the first byte before committing the HTTP status and range headers.
+        # Keep one open inode for the entire response, even if artwork replaces the path.
+        try:
+            file = path.open("rb")
+        except FileNotFoundError as error:
+            raise HTTPException(404, "Audio not found") from error
         try:
             first_available = await asset.readable(start, stop) if asset else stop
         except SourceError as error:
+            file.close()
             raise HTTPException(
                 502, "Upstream audio temporarily unavailable"
             ) from error
+        except BaseException:
+            file.close()
+            raise
 
         async def stream():
             available = first_available
             offset = start
-            while offset < stop:
-                current = asset.entry if asset else entry
-                path = (
-                    current.playback_path if current.complete else current.partial_path
-                )
-                with path.open("rb") as file:
-                    file.seek(offset)
+            with file:
+                file.seek(start)
+                while offset < stop:
                     chunk = file.read(min(CHUNK, available - offset))
-                if not chunk:
-                    raise OSError("cached audio ended earlier than indexed")
-                yield chunk
-                offset += len(chunk)
-                if asset and offset == available and offset < stop:
-                    available = await asset.readable(offset, stop)
+                    if not chunk:
+                        raise OSError("cached audio ended earlier than indexed")
+                    yield chunk
+                    offset += len(chunk)
+                    if asset and offset == available and offset < stop:
+                        available = await asset.readable(offset, stop)
 
-        return StreamingResponse(stream(), status_code=status, headers=headers)
+        return StreamingResponse(
+            stream(),
+            status_code=status,
+            headers=headers,
+            background=BackgroundTask(file.close),
+        )
 
     app.include_router(routes)
     return app

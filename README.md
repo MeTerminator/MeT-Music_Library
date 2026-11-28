@@ -65,7 +65,20 @@ uv run --locked python main.py
 
 音频下载完成后，Library 在后台下载专辑封面。QQ 音乐优先使用专辑 `pmid`，网易云音乐使用 v1 返回的专辑图片地址。曲库只缓存可嵌入封面的格式，包括 FLAC、MP3、M4A/MP4、常见 Ogg 音频和 WAV。NAC 等不支持的格式返回未命中，由 UI 继续使用云端音源。旧版留下的此类文件保留在磁盘上。封面来源不可用或嵌入失败时，已下载的受支持音频仍可播放。
 
-Library 启动时会处理 SQLite 中已下载完成的歌曲。成功嵌入封面后，`data/.streams/` 会保留原始音频字节供 Range 播放使用，因此该曲目会占用原始音频和带封面文件两份空间。请随数据目录一起保留此路径。
+Library 启动时会处理 SQLite 中已下载完成的歌曲。已有内嵌封面时直接使用。找不到可用封面时，原文件直接归档，并记录已检查的状态，重启后也不会重复请求。
+
+每首歌只保留一个归档音频。封面写入后，后续播放链接引用归档版本，Range 按归档文件的长度和 ETag 计算。已经开始的请求会读完打开的文件版本。旧版本的 Range 请求会收到完整的新文件。
+
+### 清理旧版播放副本
+
+旧版留下的 `.streams` 可以通过迁移命令清理。需要安装 FFmpeg。验证可以在服务运行时执行，应用迁移前先停止 Library。
+
+```sh
+uv run --locked python migrate_streams.py verify data/streams-migration.json
+uv run --locked python migrate_streams.py apply data/streams-migration.json
+```
+
+迁移会比较每对文件的音频数据，先更新 SQLite 中的归档长度，再移除通过校验的原始副本。校验失败的文件会保留。
 
 ## 测试
 

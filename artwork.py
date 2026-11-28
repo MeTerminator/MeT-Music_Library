@@ -1,11 +1,9 @@
 import asyncio
 import base64
-import filecmp
 import logging
 import os
 import re
 import shutil
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,7 +18,9 @@ from mutagen.oggspeex import OggSpeex
 from mutagen.oggvorbis import OggVorbis
 from mutagen.wave import WAVE
 
-from index import Entry
+from sqlalchemy.exc import SQLAlchemyError
+
+from index import Entry, Index, file_revision
 from media import EMBED_FORMATS
 
 log = logging.getLogger(__name__)
@@ -172,91 +172,134 @@ def embed_cover(path: Path, extension: str, cover: Cover) -> None:
         audio.save()
 
 
-def temp_path(directory: Path) -> Path:
-    fd, name = tempfile.mkstemp(dir=directory, prefix=".artwork-")
-    os.close(fd)
-    return Path(name)
-
-
-def retain_original(entry: Entry) -> None:
-    raw = entry.stream_path
-    if raw.is_file():
-        return
-    raw.parent.mkdir(exist_ok=True)
+def has_front_cover(entry: Entry) -> bool:
+    path, extension = entry.path, entry.track.extension
     try:
-        os.link(entry.path, raw)
-    except OSError:
-        # The cache may be on a filesystem without hard links.
-        temp = temp_path(raw.parent)
-        try:
-            shutil.copyfile(entry.path, temp)
-            temp.replace(raw)
-        finally:
-            temp.unlink(missing_ok=True)
+        if extension in {"mp3", "mpeg"}:
+            pictures = ID3(path).getall("APIC")
+        elif extension == "flac":
+            pictures = FLAC(path).pictures
+        elif extension in {"m4a", "mp4", "m4b"}:
+            return bool((MP4(path).tags or {}).get("covr"))
+        elif extension in {"wav", "wave"}:
+            tags = WAVE(path).tags
+            pictures = tags.getall("APIC") if tags is not None else []
+        else:
+            audio = File(path, options=[OggVorbis, OggOpus, OggFLAC, OggSpeex])
+            for value in audio.get("metadata_block_picture", []) if audio else ():
+                try:
+                    picture = Picture(base64.b64decode(value, validate=True))
+                    if picture.type == PictureType.COVER_FRONT:
+                        return True
+                except (MutagenError, ValueError):
+                    continue
+            return False
+        return any(picture.type == PictureType.COVER_FRONT for picture in pictures)
+    except MutagenError:
+        return False
 
 
-def stage_cover(entry: Entry, cover: Cover) -> Path:
-    temp = temp_path(entry.path.parent)
+def stage_cover(entry: Entry, cover: Cover) -> str:
+    temp = entry.staged_artwork
     try:
         shutil.copyfile(entry.path, temp)
         embed_cover(temp, entry.track.extension, cover)
         shutil.copymode(entry.path, temp)
-        retain_original(entry)
+        with temp.open("rb") as file:
+            os.fsync(file.fileno())
+            return file_revision(os.fstat(file.fileno()))
     except (MutagenError, OSError, ValueError):
         temp.unlink(missing_ok=True)
         raise
-    return temp
 
 
 class Artwork:
-    def __init__(self, client: httpx.AsyncClient):
+    def __init__(self, client: httpx.AsyncClient, index: Index):
         self.client = client
-        self.pending: asyncio.Queue[Entry] = asyncio.Queue()
+        self.index = index
+        self.pending: asyncio.Queue[str] = asyncio.Queue()
+        self.queued: set[str] = set()
         self.worker = asyncio.create_task(self.run())
 
     def enqueue(self, entry: Entry) -> None:
-        if entry.track.extension in EMBED_FORMATS:
-            self.pending.put_nowait(entry)
+        if (
+            entry.track.extension in EMBED_FORMATS
+            and not entry.artwork_checked
+            and not entry.legacy_stream.is_file()
+            and entry.token not in self.queued
+        ):
+            self.queued.add(entry.token)
+            self.pending.put_nowait(entry.token)
 
-    async def add_cover(self, entry: Entry) -> None:
-        if not entry.path.is_file() or entry.playback_path.stat().st_size != entry.size:
+    def publish(self, entry: Entry, revision: str) -> None:
+        staged = entry.staged_artwork
+        if staged.is_file() and file_revision(staged.stat()) == revision:
+            staged.replace(entry.path)
+            # Persist the rename before committing the corresponding SQLite size.
+            if hasattr(os, "O_DIRECTORY"):
+                fd = os.open(entry.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        archived = entry.path.stat()
+        if file_revision(archived) == revision:
+            self.index.finish_artworks([(entry.token, archived.st_size)])
+        elif archived.st_size == entry.size:
+            # A lost staging file leaves the original audio valid.
+            self.index.finish_artworks([(entry.token, None)])
+        else:
+            raise OSError("artwork publication cannot be recovered")
+
+    async def add_cover(self, token: str) -> None:
+        entry = self.index.by_token(token)
+        if entry is None or entry.artwork_checked or entry.legacy_stream.is_file():
             return
-        if entry.stream_path.is_file() and not entry.stream_path.samefile(entry.path):
-            same_bytes = await asyncio.to_thread(
-                filecmp.cmp, entry.stream_path, entry.path, False
-            )
-            if not same_bytes:
-                return  # The archive already contains a different, tagged representation.
-        cover = await fetch_cover(self.client, cover_urls(entry))
+        if entry.pending_artwork is not None:
+            self.publish(entry, entry.pending_artwork)
+            return
+        if not entry.path.is_file() or entry.path.stat().st_size != entry.size:
+            return
+
+        entry.staged_artwork.unlink(missing_ok=True)
+        urls = cover_urls(entry)
+        if not urls or await asyncio.to_thread(has_front_cover, entry):
+            self.index.finish_artworks([(entry.token, None)])
+            return
+        cover = await fetch_cover(self.client, urls)
         if cover is None:
+            self.index.finish_artworks([(entry.token, None)])
             return
 
         stage = asyncio.create_task(asyncio.to_thread(stage_cover, entry, cover))
         try:
-            temp = await asyncio.shield(stage)
+            revision = await asyncio.shield(stage)
         except asyncio.CancelledError:
-            (result,) = await asyncio.gather(stage, return_exceptions=True)
-            if isinstance(result, Path):
-                result.unlink(missing_ok=True)
+            await asyncio.gather(stage, return_exceptions=True)
+            entry.staged_artwork.unlink(missing_ok=True)
             raise
+        except (MutagenError, ValueError):
+            self.index.finish_artworks([(entry.token, None)])
+            return
         try:
-            # Publish on the server event loop, after the original is available at stream_path.
-            temp.replace(entry.path)
-        finally:
-            temp.unlink(missing_ok=True)
+            self.index.stage_artwork(entry.token, revision)
+        except SQLAlchemyError:
+            entry.staged_artwork.unlink(missing_ok=True)
+            raise
+        # No await between publishing the replacement and updating the index.
+        self.publish(entry, revision)
 
     async def run(self) -> None:
         while True:
-            entry = await self.pending.get()
+            token = await self.pending.get()
             try:
-                await self.add_cover(entry)
-            except (MutagenError, OSError, ValueError) as error:
+                await self.add_cover(token)
+            except (OSError, SQLAlchemyError, ValueError) as error:
                 log.warning(
-                    "Could not save artwork for %s (%s)",
-                    entry.track.mid,
-                    type(error).__name__,
+                    "Could not save artwork for %s (%s)", token, type(error).__name__
                 )
             finally:
+                self.queued.discard(token)
                 self.pending.task_done()
 
     async def close(self) -> None:
