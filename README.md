@@ -11,24 +11,26 @@ uv sync --locked
 uv run --locked python main.py
 ```
 
-| 配置 | 默认值 | 含义 |
-| --- | --- | --- |
-| `port` | `8765` | 本机 HTTP 监听端口 |
-| `path` | `/api/library/playback` | 曲库查询的 POST 路径 |
-| `quality` | `hires` | Library 请求的音质。QQ 的 `hires` 转为 `rs`，网易云使用 `hires` |
-| `realtime_playback` | `true` | 是否允许从正在下载的文件播放 |
-| `data_dir` | `data` | SQLite 和音频所在目录。相对路径以配置文件所在目录为基准，也可设为绝对路径 `/data` |
+| 配置                | 默认值  | 含义                                                                              |
+| ------------------- | ------- | --------------------------------------------------------------------------------- |
+| `port`              | `8765`  | 本机 HTTP 监听端口                                                                |
+| `prefix`            | `""`    | 同时加在播放查询和音频地址前的路径前缀                                            |
+| `quality`           | `hires` | Library 请求的音质。QQ 的 `hires` 转为 `rs`，网易云使用 `hires`                   |
+| `realtime_playback` | `true`  | 是否允许从正在下载的文件播放                                                      |
+| `data_dir`          | `data`  | SQLite 和音频所在目录。相对路径以配置文件所在目录为基准，也可设为绝对路径 `/data` |
 
-在「全局设置 → 本地曲库」启用功能，填写 `http://127.0.0.1:8765/api/library/playback`，按实际配置替换端口和路径。服务监听 `127.0.0.1`，同一数据目录应由一个服务进程管理。交互文档位于 `/docs`，机器可读契约位于 `/openapi.json`。
+在「全局设置 → 本地曲库」启用功能，填写默认地址 `http://127.0.0.1:8765/playback`。如果配置 `"prefix": "/library"`，则查询路径为 `/library/playback`，返回的音频链接以 `/library/audio/` 开头。
 
-默认允许 `http://localhost:3000`、`http://127.0.0.1:3000` 和 `https://music.met6.top:444` 跨域查询和播放。环境变量 `MET_MUSIC_LIBRARY_CORS_ORIGINS` 可用逗号分隔的来源替换默认列表。
+服务监听 `127.0.0.1`，同一数据目录应由一个服务进程管理。交互文档位于 `/docs`，机器可读契约位于 `/openapi.json`。
+
+默认允许任意来源、HTTP 方法和请求头通过 CORS 检查。需要限制来源时，可将环境变量 `MET_MUSIC_LIBRARY_CORS_ORIGINS` 设为逗号分隔的来源列表。
 
 ## 查询契约
 
-向配置的路径 POST JSON。
+向 `/playback` POST JSON。配置了前缀时，使用带前缀的路径。
 
 ```json
-{"mid": "0005dirY2kDGd8"}
+{ "mid": "0005dirY2kDGd8" }
 ```
 
 纯数字 MID 按网易云 ID 查询，含字母的 MID 按 QQ 音乐查询。QQ 请提供含字母的歌曲 MID，纯数字值缺少平台信息时无法区分。已发布的 UI 仍可用 `id` 传入同一个值，并携带旧字段。服务只读取 `mid` 或其别名 `id`，随后使用本地配置和自己请求的 v1 响应。缺少有效标识时返回 HTTP 422。
@@ -39,7 +41,7 @@ uv run --locked python main.py
 {
   "use_local": true,
   "url": "http://127.0.0.1:8765/audio/11111111111111111111111111111111.flac",
-  "quality": {"level": "SQ", "label": "无损 FLAC", "format": "flac"}
+  "quality": { "level": "SQ", "label": "无损 FLAC", "format": "flac" }
 }
 ```
 

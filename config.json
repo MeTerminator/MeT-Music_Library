@@ -1,6 +1,6 @@
 {
   "port": 8765,
-  "path": "/api/library/playback",
+  "prefix": "",
   "quality": "hires",
   "realtime_playback": true,
   "data_dir": "data"

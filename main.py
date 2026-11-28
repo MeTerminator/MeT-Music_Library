@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi import APIRouter, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
@@ -13,11 +13,6 @@ from config import Config
 from contracts import PlaybackRequest, PlaybackResponse
 from media import SourceError
 
-DEFAULT_CORS_ORIGINS = (
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    "https://music.met6.top:444",
-)
 BYTE_RANGE = re.compile(r"bytes=([0-9]{0,19})-([0-9]{0,19})", re.I)
 
 
@@ -58,22 +53,22 @@ def create_app(
                 await app.state.library.close()
 
     app = FastAPI(title="MeT-Music Library", version="0.1.0", lifespan=lifespan)
-    origins = os.environ.get(
-        "MET_MUSIC_LIBRARY_CORS_ORIGINS", ",".join(DEFAULT_CORS_ORIGINS)
-    )
+    origins = os.environ.get("MET_MUSIC_LIBRARY_CORS_ORIGINS", "*")
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
             origin.strip() for origin in origins.split(",") if origin.strip()
         ],
-        allow_methods=["POST", "GET", "HEAD"],
+        allow_methods=["*"],
         allow_private_network=True,
-        allow_headers=["Content-Type", "Range", "If-Range"],
+        allow_headers=["*"],
         expose_headers=["Accept-Ranges", "Content-Range"],
     )
 
-    @app.post(
-        config.path,
+    routes = APIRouter(prefix=config.prefix)
+
+    @routes.post(
+        "/playback",
         description="Resolve cached audio using a song mid and the library configuration.",
     )
     async def resolve_playback(
@@ -100,7 +95,7 @@ def create_app(
             "quality": quality,
         }
 
-    @app.api_route(
+    @routes.api_route(
         "/audio/{token}.{extension}", methods=["GET", "HEAD"], include_in_schema=False
     )
     async def library_audio(
@@ -166,6 +161,7 @@ def create_app(
 
         return StreamingResponse(stream(), status_code=status, headers=headers)
 
+    app.include_router(routes)
     return app
 
 
