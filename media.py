@@ -6,6 +6,7 @@ from urllib.parse import unquote, urlsplit
 
 import httpx
 
+from contracts import SongPlatform
 
 UPSTREAM_URL = "https://music.met6.top:444/api/web/song/url/v1"
 CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)", re.ASCII)
@@ -96,7 +97,7 @@ class SourceError(Exception):
 @dataclass(frozen=True)
 class Track:
     mid: str
-    platform: str
+    platform: SongPlatform
     requested_quality: str
     level: str
     label: str
@@ -139,10 +140,6 @@ class Source:
     first_byte: bytes | None = None
 
 
-def platform_for(mid: str) -> str:
-    return "netease" if mid.isdecimal() else "qq"
-
-
 def strong_etag(response: httpx.Response) -> str | None:
     value = response.headers.get("etag", "")
     return value if value.startswith('"') and value.endswith('"') else None
@@ -159,15 +156,16 @@ def validate_audio_response(response: httpx.Response) -> None:
         raise SourceError("upstream returned a document instead of audio")
 
 
-async def resolve_source(client: httpx.AsyncClient, mid: str, quality: str) -> Source:
-    platform = platform_for(mid)
+async def resolve_source(
+    client: httpx.AsyncClient, platform: SongPlatform, song_id: str, quality: str
+) -> Source:
     requested = quality.lower()
     level = (
         QQ_REQUEST_LEVELS.get(requested, requested) if platform == "qq" else requested
     )
     params = {
         "platform": platform,
-        "id": mid,
+        "id": song_id,
         "level": level,
         "audio_api": 2,
         "timestamp": time.time_ns() // 1_000_000,
@@ -185,7 +183,7 @@ async def resolve_source(client: httpx.AsyncClient, mid: str, quality: str) -> S
         url = item.get("url")
         level = info.get("file_quality") or item.get("level")
         if (
-            mid in map(str, identities)
+            song_id in map(str, identities)
             and not item.get("isTrial")
             and item.get("code") == 200
             and isinstance(url, str)
@@ -195,7 +193,7 @@ async def resolve_source(client: httpx.AsyncClient, mid: str, quality: str) -> S
             break
     else:
         raise SourceError(
-            "v1 did not return a full playback source for the requested mid"
+            "v1 did not return a full playback source for the requested song ID"
         )
 
     url_parts = urlsplit(url)
@@ -210,7 +208,7 @@ async def resolve_source(client: httpx.AsyncClient, mid: str, quality: str) -> S
         or (extension and extension not in EMBED_FORMATS)
     ):
         raise SourceError("audio format does not support embedded artwork")
-    title = info.get("name") or info.get("title") or mid
+    title = info.get("name") or info.get("title") or song_id
     artists = tuple(
         singer["name"]
         for singer in info.get("singer") or []
@@ -245,7 +243,7 @@ async def resolve_source(client: httpx.AsyncClient, mid: str, quality: str) -> S
                 "could not identify a format that supports embedded artwork"
             )
         track = Track(
-            mid,
+            song_id,
             platform,
             requested,
             level,

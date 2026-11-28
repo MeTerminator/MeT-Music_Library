@@ -1,6 +1,6 @@
 # MeT-Music Library
 
-MeT-Music 的外置曲库。服务按歌曲 MID 查询本地缓存，缺少可用文件时从固定的 v1 地址 `https://music.met6.top:444/api/web/song/url/v1` 重新取链并下载。
+MeT-Music 的外置曲库。服务按平台和歌曲 ID 查询本地缓存，缺少可用文件时从固定的 v1 地址 `https://music.met6.top:444/api/web/song/url/v1` 重新取链并下载。
 
 ## 配置和启动
 
@@ -30,10 +30,16 @@ uv run --locked python main.py
 向 `/playback` POST JSON。配置了前缀时，使用带前缀的路径。
 
 ```json
-{ "mid": "0005dirY2kDGd8" }
+{ "id": "0005dirY2kDGd8", "platform": "qq" }
 ```
 
-纯数字 MID 按网易云 ID 查询，含字母的 MID 按 QQ 音乐查询。QQ 请提供含字母的歌曲 MID，纯数字值缺少平台信息时无法区分。已发布的 UI 仍可用 `id` 传入同一个值，并携带旧字段。服务只读取 `mid` 或其别名 `id`，随后使用本地配置和自己请求的 v1 响应。缺少有效标识时返回 HTTP 422。
+网易云音乐示例：
+
+```json
+{ "id": 347230, "platform": "netease" }
+```
+
+`id` 和 `platform` 均为必填字段。`platform` 使用 `qq` 或 `netease`，`id` 接受字符串或整数，网易云歌曲 ID 为数字。Library 根据明确指定的平台查询缓存和请求 v1。现有 UI 传入的其他字段会被忽略，音质仍以 Library 配置为准。缺少字段或值无效时返回 HTTP 422。
 
 可播放时返回 HTTP 200 和本地音频地址，音质字段反映 v1 实际返回的文件。
 

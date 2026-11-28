@@ -69,13 +69,13 @@ def create_app(
 
     @routes.post(
         "/playback",
-        description="Resolve cached audio using a song mid and the library configuration.",
+        description="Resolve cached audio by song ID and platform.",
     )
     async def resolve_playback(
         body: PlaybackRequest, request: Request
     ) -> PlaybackResponse:
         library: Library = request.app.state.library
-        entry = await library.lookup(body.mid)
+        entry = await library.lookup(body.platform, str(body.id))
         if entry is None:
             return {"use_local": False}
         quality = {

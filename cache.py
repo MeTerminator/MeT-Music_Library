@@ -9,13 +9,13 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from artwork import Artwork
 from config import Config
+from contracts import SongPlatform
 from index import Entry, Index
 from media import (
     CONTENT_RANGE,
     EMBED_FORMATS,
     Source,
     SourceError,
-    platform_for,
     resolve_source,
     strong_etag,
     validate_audio_response,
@@ -213,7 +213,7 @@ class Library:
         self.index = Index(config.data_dir)
         self.slots = asyncio.Semaphore(8)
         self.assets: dict[str, Asset] = {}
-        self.resolving: dict[str, asyncio.Task] = {}
+        self.resolving: dict[tuple[SongPlatform, str], asyncio.Task[Entry | None]] = {}
         self.artwork = Artwork(client)
         for entry in self.index.completed():
             self.artwork.enqueue(entry)
@@ -229,13 +229,17 @@ class Library:
             self.artwork.enqueue(entry)
         return entry
 
-    async def prepare(self, mid: str, previous: Entry | None) -> Entry | None:
+    async def prepare(
+        self, platform: SongPlatform, song_id: str, previous: Entry | None
+    ) -> Entry | None:
         source = None
         adopted = False
         try:
             if previous and (old := self.assets.pop(previous.token, None)):
                 await old.stop()
-            source = await resolve_source(self.client, mid, self.config.quality)
+            source = await resolve_source(
+                self.client, platform, song_id, self.config.quality
+            )
             reusable = (
                 previous
                 and source.etag
@@ -276,7 +280,10 @@ class Library:
             return asset.entry
         except (AttributeError, TypeError, *FAILURES) as error:
             log.warning(
-                "Could not resolve audio for %s (%s)", mid, type(error).__name__
+                "Could not resolve audio for %s:%s (%s)",
+                platform,
+                song_id,
+                type(error).__name__,
             )
             return None
         finally:
@@ -286,14 +293,14 @@ class Library:
                 and not adopted
             ):
                 await source.initial_response.aclose()
-            self.resolving.pop(mid, None)
+            self.resolving.pop((platform, song_id), None)
 
     def release_complete(self, asset: Asset) -> None:
         if asset.entry.complete and self.assets.get(asset.entry.token) is asset:
             self.assets.pop(asset.entry.token, None)
 
-    async def lookup(self, mid: str) -> Entry | None:
-        entry = self.index.lookup(platform_for(mid), mid, self.config.quality.lower())
+    async def lookup(self, platform: SongPlatform, song_id: str) -> Entry | None:
+        entry = self.index.lookup(platform, song_id, self.config.quality.lower())
         if entry is not None and entry.track.extension in EMBED_FORMATS:
             complete = self.complete_file(entry)
             if complete is not None:
@@ -302,10 +309,11 @@ class Library:
             if asset and asset.error is None:
                 return entry if self.config.realtime_playback else None
 
-        task = self.resolving.get(mid)
+        key = (platform, song_id)
+        task = self.resolving.get(key)
         if task is None:
-            task = asyncio.create_task(self.prepare(mid, entry))
-            self.resolving[mid] = task
+            task = asyncio.create_task(self.prepare(platform, song_id, entry))
+            self.resolving[key] = task
         if self.config.realtime_playback:
             return await asyncio.shield(task)
         return None
