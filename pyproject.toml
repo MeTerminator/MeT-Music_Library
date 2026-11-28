@@ -1,0 +1,23 @@
+[project]
+name = "met-music-library"
+version = "0.1.0"
+description = "External local music library endpoint for MeT-Music UI"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.165,<1",
+    "httpx>=0.28,<1",
+    "mutagen>=1.48.1,<2",
+    "pydantic>=2.8,<3",
+    "sqlalchemy>=2.0,<2.1",
+    "starlette>=1.10,<2",
+    "uvicorn>=0.34,<1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8,<10",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
