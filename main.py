@@ -84,10 +84,15 @@ def create_app(
         if resource is None:
             return {"use_local": False}
         entry, _ = resource
-        try:
-            revision = file_revision(entry.playback_path.stat())
-        except FileNotFoundError:
-            return {"use_local": False}
+        url = request.url_for(
+            "library_audio", token=entry.token, extension=entry.track.extension
+        )
+        if not entry.artwork_checked:
+            try:
+                library.download_views.retain(entry.token, entry.playback_path)
+            except OSError:
+                return {"use_local": False}
+            url = url.include_query_params(v="downloading")
         quality = {
             "level": entry.track.level,
             "label": entry.track.label,
@@ -97,11 +102,7 @@ def create_app(
         }
         return {
             "use_local": True,
-            "url": str(
-                request.url_for(
-                    "library_audio", token=entry.token, extension=entry.track.extension
-                ).include_query_params(v=revision)
-            ),
+            "url": str(url),
             "quality": quality,
         }
 
@@ -121,17 +122,32 @@ def create_app(
             raise HTTPException(404, "Audio not found")
         entry, asset = resource
         path = entry.playback_path
+        version = request.query_params.get("v")
+        if version is None and not entry.artwork_checked:
+            raise HTTPException(404, "Archived audio not ready")
+        if version is not None:
+            try:
+                original = library.download_views.get(token)
+                if (
+                    original is None
+                    and version == "downloading"
+                    and entry.artwork_changed
+                ):
+                    raise HTTPException(410, "Downloading link expired")
+                if original is not None and (
+                    version == "downloading" or version == file_revision(original.stat())
+                ):
+                    path = original
+            except FileNotFoundError as error:
+                raise HTTPException(404, "Audio not found") from error
         try:
-            revision = file_revision(path.stat())
+            stat = path.stat()
         except FileNotFoundError as error:
             raise HTTPException(404, "Audio not found") from error
-        etag = f'"{entry.token}-{revision}"'
-        requested_revision = request.query_params.get("v")
-        stale = (
-            requested_revision != revision
-            if requested_revision is not None
-            else entry.artwork_changed
-        )
+        revision = file_revision(stat)
+        size = entry.size if asset else stat.st_size
+        etag = f'"{token}-{revision}"'
+        stale = version not in (None, "downloading", revision)
         headers = {
             "Accept-Ranges": "bytes",
             "Cache-Control": "private, no-store",
@@ -143,13 +159,13 @@ def create_app(
         ):
             range_header = None
         try:
-            start, stop, partial = select_range(range_header, entry.size)
+            start, stop, partial = select_range(range_header, size)
         except ValueError:
-            headers["Content-Range"] = f"bytes */{entry.size}"
+            headers["Content-Range"] = f"bytes */{size}"
             return Response(status_code=416, headers=headers)
         headers["Content-Length"] = str(stop - start)
         if partial:
-            headers["Content-Range"] = f"bytes {start}-{stop - 1}/{entry.size}"
+            headers["Content-Range"] = f"bytes {start}-{stop - 1}/{size}"
         status = 206 if partial else 200
         if request.method == "HEAD":
             return Response(status_code=status, headers=headers)

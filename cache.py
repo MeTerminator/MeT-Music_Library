@@ -10,6 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from artwork import Artwork
 from config import Config
 from contracts import SongPlatform
+from download_views import DownloadViews
 from index import Entry, Index
 from media import (
     CONTENT_RANGE,
@@ -214,6 +215,7 @@ class Library:
         self.slots = asyncio.Semaphore(8)
         self.assets: dict[str, Asset] = {}
         self.resolving: dict[tuple[SongPlatform, str], asyncio.Task[Entry | None]] = {}
+        self.download_views = DownloadViews(config.data_dir)
         self.artwork = Artwork(client, self.index)
         for entry in self.index.completed():
             self.artwork.enqueue(entry)
@@ -363,4 +365,5 @@ class Library:
         for asset in list(self.assets.values()):
             await asset.stop()
         await self.artwork.close()
+        await self.download_views.close()
         self.index.close()
