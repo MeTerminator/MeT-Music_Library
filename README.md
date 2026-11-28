@@ -79,9 +79,3 @@ uv run --locked python migrate_streams.py apply data/streams-migration.json
 ```
 
 迁移会比较每对文件的音频数据，先更新 SQLite 中的归档长度，再移除通过校验的原始副本。校验失败的文件会保留。
-
-## 测试
-
-```sh
-uv run --locked pytest
-```
