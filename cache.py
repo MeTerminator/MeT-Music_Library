@@ -11,7 +11,7 @@ from artwork import Artwork
 from config import Config
 from contracts import SongPlatform
 from download_views import DownloadViews
-from index import Entry, Index
+from index import Entry, Index, file_revision
 from media import (
     CONTENT_RANGE,
     EMBED_FORMATS,
@@ -212,6 +212,7 @@ class Library:
         self.config = config
         self.client = client
         self.index = Index(config.data_dir)
+        self.storage_lock = asyncio.Lock()
         self.slots = asyncio.Semaphore(8)
         self.assets: dict[str, Asset] = {}
         self.resolving: dict[tuple[SongPlatform, str], asyncio.Task[Entry | None]] = {}
@@ -220,24 +221,47 @@ class Library:
         for entry in self.index.completed():
             self.artwork.enqueue(entry)
 
+    async def ensure_storage(self) -> bool:
+        if self.index.available():
+            return True
+        async with self.storage_lock:
+            if self.index.available():
+                return True
+            await self.stop_cache_workers()
+            self.index.close()
+            try:
+                self.index = Index(self.config.data_dir)
+            except (OSError, SQLAlchemyError) as error:
+                log.warning("Could not reopen the Library cache: %s", error)
+                return False
+            self.artwork = Artwork(self.client, self.index)
+            for entry in self.index.completed():
+                self.artwork.enqueue(entry)
+            return True
+
     def complete_file(self, entry: Entry) -> Entry | None:
         if entry.pending_artwork is not None:
             try:
-                self.artwork.publish(entry, entry.pending_artwork)
-            except (OSError, SQLAlchemyError) as error:
-                log.warning(
-                    "Could not publish artwork for %s (%s)",
-                    entry.token,
-                    type(error).__name__,
-                )
-            entry = self.index.by_token(entry.token)
-            if entry is None:
+                stat = entry.path.stat()
+            except FileNotFoundError:
                 return None
+            if (
+                file_revision(stat) == entry.pending_artwork
+                and (stat.st_size != entry.size or not entry.artwork_changed)
+            ):
+                # An older release already replaced the archive before updating SQLite.
+                self.index.reconcile_artwork_size(entry.token, stat.st_size)
+                entry = replace(
+                    entry, size=stat.st_size, etag=None, artwork_changed=True,
+                )
         candidate = replace(entry, complete=True)
-        if (
-            not candidate.path.is_file()
-            or candidate.playback_path.stat().st_size != entry.size
-        ):
+        try:
+            if (
+                not candidate.path.is_file()
+                or candidate.playback_path.stat().st_size != entry.size
+            ):
+                return None
+        except FileNotFoundError:
             return None
         if not entry.complete:
             if self.index.spans(entry.token) != [(0, entry.size)]:
@@ -252,8 +276,12 @@ class Library:
         source = None
         adopted = False
         try:
-            if previous and (old := self.assets.pop(previous.token, None)):
-                await old.stop()
+            if previous:
+                if old := self.assets.pop(previous.token, None):
+                    await old.stop()
+                if previous.complete or not previous.partial_path.is_file():
+                    self.index.discard(previous)
+                    previous = None
             source = await resolve_source(
                 self.client, platform, song_id, self.config.quality
             )
@@ -317,22 +345,16 @@ class Library:
             self.assets.pop(asset.entry.token, None)
 
     async def lookup(self, platform: SongPlatform, song_id: str) -> Entry | None:
+        if not await self.ensure_storage():
+            return None
         entry = self.index.lookup(platform, song_id, self.config.quality.lower())
         if entry is not None and entry.track.extension in EMBED_FORMATS:
             complete = self.complete_file(entry)
             if complete is not None:
                 self.artwork.enqueue(complete)
-                if (
-                    self.config.realtime_playback
-                    or complete.artwork_checked
-                    or complete.legacy_stream.is_file()
-                ):
-                    return complete
-                return None
-            if entry.pending_artwork is not None:
-                return None
+                return complete
             asset = self.assets.get(entry.token)
-            if asset and asset.error is None:
+            if asset and asset.error is None and entry.partial_path.is_file():
                 return entry if self.config.realtime_playback else None
 
         key = (platform, song_id)
@@ -341,12 +363,22 @@ class Library:
             task = asyncio.create_task(self.prepare(platform, song_id, entry))
             self.resolving[key] = task
         if self.config.realtime_playback:
-            return await asyncio.shield(task)
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not task.cancelled():
+                    raise
         return None
 
     def get_audio(self, token: str) -> tuple[Entry, Asset | None] | None:
         asset = self.assets.get(token)
-        if asset and not asset.entry.complete and self.config.realtime_playback:
+        if (
+            asset
+            and not asset.entry.complete
+            and asset.error is None
+            and asset.entry.partial_path.is_file()
+            and self.config.realtime_playback
+        ):
             return asset.entry, asset
         entry = self.index.by_token(token)
         if (
@@ -357,13 +389,18 @@ class Library:
             return complete, None
         return None
 
-    async def close(self) -> None:
+    async def stop_cache_workers(self) -> None:
         tasks = list(self.resolving.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         for asset in list(self.assets.values()):
             await asset.stop()
+        self.resolving.clear()
+        self.assets.clear()
         await self.artwork.close()
+
+    async def close(self) -> None:
+        await self.stop_cache_workers()
         await self.download_views.close()
         self.index.close()

@@ -18,17 +18,6 @@ class DownloadViews:
         self.root = data_dir / ".downloading"
         self.worker = asyncio.create_task(self.clean_periodically())
 
-    def retain(self, token: str, source: Path) -> None:
-        destination = self.root / token
-        self.root.mkdir(exist_ok=True)
-        try:
-            os.link(source, destination)
-        except FileExistsError:
-            if not source.samefile(destination):
-                raise OSError("download version no longer matches the retained file")
-        stat = destination.stat()
-        os.utime(destination, ns=(time.time_ns(), stat.st_mtime_ns))
-
     def get(self, token: str) -> Path | None:
         path = self.root / token
         try:

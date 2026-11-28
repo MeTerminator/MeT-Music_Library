@@ -107,6 +107,14 @@ class Track:
     info: dict
     duration_ms: int | None
 
+    @property
+    def quality_suffix(self) -> str:
+        label = truncate(clean_component(self.label, self.level), 40)
+        return f" [{label}]"
+
+    def cover_stem(self, audio_stem: str) -> str:
+        return audio_stem.removesuffix(self.quality_suffix)
+
     def filename(self, number: int = 1) -> str:
         title = self.title
         if self.artists:
@@ -114,9 +122,8 @@ class Track:
         if DEVICE_NAME.match(title):
             title = "_" + title
         title = clean_component(title, self.mid)
-        label = truncate(clean_component(self.label, self.level), 40)
         collision = f" ({number})" if number > 1 else ""
-        suffix = f"{collision} [{label}].{self.extension}"
+        suffix = f"{collision}{self.quality_suffix}.{self.extension}"
         return truncate(title, 240 - len(suffix.encode())) + suffix
 
 

@@ -6,13 +6,14 @@ from typing import Annotated
 import httpx
 from fastapi import APIRouter, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from starlette.background import BackgroundTask
+from starlette.datastructures import URL
 
 from cache import CHUNK, Library
 from config import Config
 from contracts import PlaybackRequest, PlaybackResponse
-from index import file_revision
+from index import Entry, file_revision
 from media import SourceError
 
 BYTE_RANGE = re.compile(r"bytes=([0-9]{0,19})-([0-9]{0,19})", re.I)
@@ -69,6 +70,18 @@ def create_app(
 
     routes = APIRouter(prefix=config.prefix)
 
+    def audio_url(request: Request, entry: Entry) -> URL:
+        url = request.url_for(
+            "library_audio", token=entry.token, extension=entry.track.extension
+        )
+        if not entry.complete:
+            url = url.include_query_params(v="downloading")
+        return url
+
+    def recovery_redirect(request: Request, entry: Entry) -> Response:
+        url = audio_url(request, entry).include_query_params(reload="1")
+        return RedirectResponse(url, headers={"Cache-Control": "no-store"})
+
     @routes.post(
         "/playback",
         description="Resolve cached audio by song ID and platform.",
@@ -84,15 +97,7 @@ def create_app(
         if resource is None:
             return {"use_local": False}
         entry, _ = resource
-        url = request.url_for(
-            "library_audio", token=entry.token, extension=entry.track.extension
-        )
-        if not entry.artwork_checked:
-            try:
-                library.download_views.retain(entry.token, entry.playback_path)
-            except OSError:
-                return {"use_local": False}
-            url = url.include_query_params(v="downloading")
+        url = audio_url(request, entry)
         quality = {
             "level": entry.track.level,
             "label": entry.track.label,
@@ -117,23 +122,34 @@ def create_app(
         if_range: Annotated[str | None, Header(alias="If-Range")] = None,
     ) -> Response:
         library: Library = request.app.state.library
+        if not await library.ensure_storage():
+            raise HTTPException(503, "Library storage temporarily unavailable")
         resource = library.get_audio(token)
-        if resource is None or resource[0].track.extension != extension:
+        if resource is None:
+            track = library.index.recovery_track(token, extension)
+            if track is None:
+                raise HTTPException(404, "Audio not found")
+            replacement = await library.lookup(*track)
+            resource = library.get_audio(replacement.token) if replacement else None
+            if resource is None:
+                raise HTTPException(
+                    503, "Replacement audio not ready", headers={"Retry-After": "1"}
+                )
+            if resource[0].token != token:
+                return recovery_redirect(request, resource[0])
+        if resource[0].track.extension != extension:
             raise HTTPException(404, "Audio not found")
         entry, asset = resource
         path = entry.playback_path
         version = request.query_params.get("v")
-        if version is None and not entry.artwork_checked:
+        if version is None and not entry.complete:
             raise HTTPException(404, "Archived audio not ready")
         if version is not None:
             try:
                 original = library.download_views.get(token)
-                if (
-                    original is None
-                    and version == "downloading"
-                    and entry.artwork_changed
-                ):
-                    raise HTTPException(410, "Downloading link expired")
+                if original is None and version == "downloading":
+                    if entry.artwork_changed:
+                        return recovery_redirect(request, entry)
                 if original is not None and (
                     version == "downloading" or version == file_revision(original.stat())
                 ):
@@ -147,7 +163,10 @@ def create_app(
         revision = file_revision(stat)
         size = entry.size if asset else stat.st_size
         etag = f'"{token}-{revision}"'
-        stale = version not in (None, "downloading", revision)
+        stale = (
+            request.query_params.get("reload") == "1"
+            or version not in (None, "downloading", revision)
+        )
         headers = {
             "Accept-Ranges": "bytes",
             "Cache-Control": "private, no-store",
@@ -170,7 +189,7 @@ def create_app(
         if request.method == "HEAD":
             return Response(status_code=status, headers=headers)
 
-        # Keep one open inode for the entire response, even if artwork replaces the path.
+        # Keep one open inode for the entire response, even if the archive path is replaced during maintenance.
         try:
             file = path.open("rb")
         except FileNotFoundError as error:

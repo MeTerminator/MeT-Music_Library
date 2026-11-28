@@ -26,6 +26,7 @@ from sqlalchemy.orm import (
     sessionmaker,
 )
 
+from contracts import SongPlatform
 from media import Source, Track
 
 
@@ -45,6 +46,10 @@ class Entry:
     artwork_checked: bool = False
     artwork_changed: bool = False
     pending_artwork: str | None = None
+
+    def cover_path(self, extension: str) -> Path:
+        stem = self.track.cover_stem(self.path.stem)
+        return self.path.with_name(stem + extension)
 
     @property
     def partial_path(self) -> Path:
@@ -117,12 +122,22 @@ class ArtworkRecord(Base):
     changed: Mapped[bool] = mapped_column(default=False)
 
 
+class RetiredAudioRecord(Base):
+    __tablename__ = "retired_audio"
+
+    token: Mapped[str] = mapped_column(Text, primary_key=True)
+    platform: Mapped[SongPlatform] = mapped_column(Text)
+    mid: Mapped[str] = mapped_column(Text)
+    extension: Mapped[str] = mapped_column(Text)
+
+
 class Index:
     def __init__(self, root: Path):
         self.root = root
+        self.path = root / "library.sqlite3"
         root.mkdir(parents=True, exist_ok=True)
         self.engine = create_engine(
-            URL.create("sqlite+pysqlite", database=str(root / "library.sqlite3"))
+            URL.create("sqlite+pysqlite", database=str(self.path))
         )
 
         @event.listens_for(self.engine, "connect")
@@ -130,7 +145,14 @@ class Index:
             connection.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY, True)
 
         Base.metadata.create_all(self.engine)
+        self.revision = file_revision(self.path.stat())
         self.sessions = sessionmaker(self.engine)
+
+    def available(self) -> bool:
+        try:
+            return file_revision(self.path.stat()) == self.revision
+        except FileNotFoundError:
+            return False
 
     def _entry(self, row: AudioRecord) -> Entry:
         metadata = json.loads(row.track_metadata)
@@ -175,24 +197,30 @@ class Index:
         track = source.track
         folder = self.root / date.today().isoformat()
         folder.mkdir(exist_ok=True)
-        existing = {path.name.casefold() for path in folder.iterdir()}
+        existing = {Path(path.name.removesuffix(".part")).stem.casefold()
+                    for path in folder.iterdir()}
         number = 1
         entry = None
         try:
             with self.sessions.begin() as session:
+                reserved = session.scalars(
+                    select(AudioRecord).where(
+                        AudioRecord.path.startswith(folder.name + "/", autoescape=True)
+                    )
+                )
+                for row in reserved:
+                    reserved_entry = self._entry(row)
+                    stem = reserved_entry.path.stem
+                    existing.add(stem.casefold())
+                    existing.add(reserved_entry.track.cover_stem(stem).casefold())
                 while True:
                     filepath = folder / track.filename(number)
-                    relative = filepath.relative_to(self.root).as_posix()
-                    reserved = session.scalar(
-                        select(AudioRecord.token).filter_by(path=relative)
-                    )
-                    if (
-                        not reserved
-                        and filepath.name.casefold() not in existing
-                        and (filepath.name + ".part").casefold() not in existing
-                    ):
+                    stem = filepath.stem.casefold()
+                    cover_stem = track.cover_stem(filepath.stem).casefold()
+                    if stem not in existing and cover_stem not in existing:
                         break
                     number += 1
+                relative = filepath.relative_to(self.root).as_posix()
                 token = uuid.uuid4().hex
                 entry = Entry(
                     token,
@@ -252,13 +280,21 @@ class Index:
             row.complete = 1
             row.spans.clear()
 
-    def stage_artwork(self, token: str, revision: str) -> None:
+    def stage_artworks(self, updates: Iterable[tuple[str, str]]) -> None:
+        with self.sessions.begin() as session, session.no_autoflush:
+            for token, revision in updates:
+                row = session.get_one(AudioRecord, token)
+                if row.artwork is None:
+                    row.artwork = ArtworkRecord(pending_revision=revision)
+                else:
+                    row.artwork.pending_revision = revision
+
+    def reconcile_artwork_size(self, token: str, size: int) -> None:
         with self.sessions.begin() as session:
             row = session.get_one(AudioRecord, token)
-            if row.artwork is None:
-                row.artwork = ArtworkRecord(pending_revision=revision)
-            else:
-                row.artwork.pending_revision = revision
+            row.size = size
+            row.etag = None
+            row.artwork.changed = True
 
     def finish_artworks(self, updates: Iterable[tuple[str, int | None]]) -> None:
         with self.sessions.begin() as session, session.no_autoflush:
@@ -272,12 +308,35 @@ class Index:
                     row.etag = None
                     row.artwork.changed = True
 
+    def recovery_track(
+        self, token: str, extension: str
+    ) -> tuple[SongPlatform, str] | None:
+        with self.sessions() as session:
+            current = session.get(AudioRecord, token)
+            if current is not None:
+                track = self._entry(current).track
+                if track.extension == extension:
+                    return track.platform, track.mid
+                return None
+            retired = session.get(RetiredAudioRecord, token)
+            if retired is not None and retired.extension == extension:
+                return retired.platform, retired.mid
+        return None
+
     def discard(self, entry: Entry) -> None:
         # Preserve any final file found in an inconsistent index.
         entry.partial_path.unlink(missing_ok=True)
         with self.sessions.begin() as session:
             row = session.get(AudioRecord, entry.token)
             if row is not None:
+                session.add(
+                    RetiredAudioRecord(
+                        token=entry.token,
+                        platform=entry.track.platform,
+                        mid=entry.track.mid,
+                        extension=entry.track.extension,
+                    )
+                )
                 session.delete(row)
 
     def close(self) -> None:

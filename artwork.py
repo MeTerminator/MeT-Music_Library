@@ -3,15 +3,15 @@ import base64
 import logging
 import os
 import re
-import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
 from mutagen import File, MutagenError
 from mutagen.flac import FLAC, Picture
-from mutagen.id3 import APIC, ID3, ID3NoHeaderError, PictureType
-from mutagen.mp4 import MP4, MP4Cover
+from mutagen.id3 import ID3, PictureType
+from mutagen.mp4 import MP4
 from mutagen.oggflac import OggFLAC
 from mutagen.oggopus import OggOpus
 from mutagen.oggspeex import OggSpeex
@@ -31,7 +31,24 @@ QQ_ALBUM_ID = re.compile(r"[A-Za-z0-9_]{1,64}")
 @dataclass(frozen=True)
 class Cover:
     data: bytes
-    mime: str
+    extension: str
+
+
+IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".gif")
+
+
+def image_cover(data: bytes) -> Cover | None:
+    if not data or len(data) > MAX_COVER_BYTES:
+        return None
+    if data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9"):
+        return Cover(data, ".jpg")
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and b"IEND" in data[-12:]:
+        return Cover(data, ".png")
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return Cover(data, ".webp")
+    if data.startswith((b"GIF87a", b"GIF89a")) and data.endswith(b";"):
+        return Cover(data, ".gif")
+    return None
 
 
 def cover_urls(entry: Entry) -> list[str]:
@@ -80,137 +97,62 @@ async def fetch_cover(client: httpx.AsyncClient, urls: list[str]) -> Cover | Non
                         break
                     buffer.extend(chunk)
                 else:
-                    data = bytes(buffer)
-                    if data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9"):
-                        return Cover(data, "image/jpeg")
-                    if data.startswith(b"\x89PNG\r\n\x1a\n") and b"IEND" in data[-12:]:
-                        return Cover(data, "image/png")
+                    if cover := image_cover(bytes(buffer)):
+                        return cover
         except httpx.HTTPError:
             log.warning("Could not download album artwork from %s", httpx.URL(url).host)
     return None
 
 
-def front_picture(cover: Cover) -> Picture:
-    picture = Picture()
-    picture.type = PictureType.COVER_FRONT
-    picture.desc = "Cover"
-    picture.mime = cover.mime
-    picture.data = cover.data
-    return picture
-
-
-def set_id3_cover(tags: ID3, cover: Cover) -> None:
-    for key in list(tags):
-        if isinstance(tags[key], APIC) and tags[key].type == PictureType.COVER_FRONT:
-            del tags[key]
-    description = "Cover"
-    while f"APIC:{description}" in tags:
-        description += " "
-    tags.add(
-        APIC(
-            encoding=3,
-            mime=cover.mime,
-            type=PictureType.COVER_FRONT,
-            desc=description,
-            data=cover.data,
-        )
-    )
-
-
-def embed_cover(path: Path, extension: str, cover: Cover) -> None:
-    if extension in {"mp3", "mpeg"}:
-        try:
-            tags = ID3(path)
-        except ID3NoHeaderError:
-            tags = ID3()
-        set_id3_cover(tags, cover)
-        tags.save(path)
-    elif extension == "flac":
-        audio = FLAC(path)
-        other_pictures = [
-            picture
-            for picture in audio.pictures
-            if picture.type != PictureType.COVER_FRONT
-        ]
-        audio.clear_pictures()
-        for picture in other_pictures:
-            audio.add_picture(picture)
-        audio.add_picture(front_picture(cover))
-        audio.save()
-    elif extension in {"m4a", "mp4", "m4b"}:
-        audio = MP4(path)
-        if audio.tags is None:
-            audio.add_tags()
-        image_format = (
-            MP4Cover.FORMAT_PNG if cover.mime == "image/png" else MP4Cover.FORMAT_JPEG
-        )
-        audio["covr"] = [MP4Cover(cover.data, imageformat=image_format)]
-        audio.save()
-    elif extension in {"wav", "wave"}:
-        audio = WAVE(path)
-        if audio.tags is None:
-            audio.add_tags()
-        set_id3_cover(audio.tags, cover)
-        audio.save()
-    else:
-        audio = File(path, options=[OggVorbis, OggOpus, OggFLAC, OggSpeex])
-        if audio is None:
-            raise MutagenError("unrecognized Ogg stream")
-        other_pictures = []
-        for value in audio.get("metadata_block_picture", []):
-            try:
-                if (
-                    Picture(base64.b64decode(value, validate=True)).type
-                    == PictureType.COVER_FRONT
-                ):
-                    continue
-            except (MutagenError, ValueError):
-                pass
-            other_pictures.append(value)
-        picture = base64.b64encode(front_picture(cover).write()).decode("ascii")
-        audio["metadata_block_picture"] = [picture, *other_pictures]
-        audio.save()
-
-
-def has_front_cover(entry: Entry) -> bool:
-    path, extension = entry.path, entry.track.extension
+def embedded_cover(path: Path, extension: str) -> Cover | None:
     try:
         if extension in {"mp3", "mpeg"}:
             pictures = ID3(path).getall("APIC")
         elif extension == "flac":
             pictures = FLAC(path).pictures
         elif extension in {"m4a", "mp4", "m4b"}:
-            return bool((MP4(path).tags or {}).get("covr"))
+            return next(
+                (cover for data in (MP4(path).tags or {}).get("covr", [])
+                 if (cover := image_cover(bytes(data))) is not None),
+                None,
+            )
         elif extension in {"wav", "wave"}:
             tags = WAVE(path).tags
-            pictures = tags.getall("APIC") if tags is not None else []
+            pictures = tags.getall("APIC") if tags else []
         else:
             audio = File(path, options=[OggVorbis, OggOpus, OggFLAC, OggSpeex])
+            pictures = []
             for value in audio.get("metadata_block_picture", []) if audio else ():
                 try:
-                    picture = Picture(base64.b64decode(value, validate=True))
-                    if picture.type == PictureType.COVER_FRONT:
-                        return True
+                    pictures.append(Picture(base64.b64decode(value, validate=True)))
                 except (MutagenError, ValueError):
                     continue
-            return False
-        return any(picture.type == PictureType.COVER_FRONT for picture in pictures)
+        return next(
+            (cover for picture in pictures
+             if picture.type == PictureType.COVER_FRONT
+             and (cover := image_cover(bytes(picture.data))) is not None),
+            None,
+        )
     except MutagenError:
-        return False
+        return None
 
 
-def stage_cover(entry: Entry, cover: Cover) -> str:
-    temp = entry.staged_artwork
+def save_cover(entry: Entry, cover: Cover) -> Path:
+    target = entry.cover_path(cover.extension)
+    fd, temp = tempfile.mkstemp(prefix=".cover-", dir=target.parent)
     try:
-        shutil.copyfile(entry.path, temp)
-        embed_cover(temp, entry.track.extension, cover)
-        shutil.copymode(entry.path, temp)
-        with temp.open("rb") as file:
-            os.fsync(file.fileno())
-            return file_revision(os.fstat(file.fileno()))
-    except (MutagenError, OSError, ValueError):
-        temp.unlink(missing_ok=True)
-        raise
+        with os.fdopen(fd, "wb") as output:
+            output.write(cover.data)
+            output.flush()
+            os.fsync(output.fileno())
+        os.chmod(temp, entry.path.stat().st_mode & 0o666)
+        try:
+            os.link(temp, target)
+        except FileExistsError:
+            pass
+    finally:
+        Path(temp).unlink(missing_ok=True)
+    return target
 
 
 class Artwork:
@@ -231,63 +173,32 @@ class Artwork:
             self.queued.add(entry.token)
             self.pending.put_nowait(entry.token)
 
-    def publish(self, entry: Entry, revision: str) -> None:
-        staged = entry.staged_artwork
-        if staged.is_file() and file_revision(staged.stat()) == revision:
-            staged.replace(entry.path)
-            # Persist the rename before committing the corresponding SQLite size.
-            if hasattr(os, "O_DIRECTORY"):
-                fd = os.open(entry.path.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-        archived = entry.path.stat()
-        if file_revision(archived) == revision:
-            self.index.finish_artworks([(entry.token, archived.st_size)])
-        elif archived.st_size == entry.size:
-            # A lost staging file leaves the original audio valid.
-            self.index.finish_artworks([(entry.token, None)])
-        else:
-            raise OSError("artwork publication cannot be recovered")
-
     async def add_cover(self, token: str) -> None:
         entry = self.index.by_token(token)
         if entry is None or entry.artwork_checked or entry.legacy_stream.is_file():
             return
-        if entry.pending_artwork is not None:
-            self.publish(entry, entry.pending_artwork)
+        try:
+            current = entry.path.stat()
+        except FileNotFoundError:
             return
-        if not entry.path.is_file() or entry.path.stat().st_size != entry.size:
+        revision = file_revision(current)
+        if current.st_size != entry.size and revision != entry.pending_artwork:
             return
 
-        entry.staged_artwork.unlink(missing_ok=True)
-        urls = cover_urls(entry)
-        if not urls or await asyncio.to_thread(has_front_cover, entry):
-            self.index.finish_artworks([(entry.token, None)])
+        staged = entry.staged_artwork
+        image_path = staged if entry.pending_artwork and staged.is_file() else entry.path
+        cover = None
+        if not any(entry.cover_path(ext).is_file() for ext in IMAGE_SUFFIXES):
+            cover = await asyncio.to_thread(embedded_cover, image_path, entry.track.extension)
+            if cover is None:
+                cover = await fetch_cover(self.client, cover_urls(entry))
+        if self.index.by_token(token) is None or file_revision(entry.path.stat()) != revision:
             return
-        cover = await fetch_cover(self.client, urls)
-        if cover is None:
-            self.index.finish_artworks([(entry.token, None)])
-            return
-
-        stage = asyncio.create_task(asyncio.to_thread(stage_cover, entry, cover))
-        try:
-            revision = await asyncio.shield(stage)
-        except asyncio.CancelledError:
-            await asyncio.gather(stage, return_exceptions=True)
-            entry.staged_artwork.unlink(missing_ok=True)
-            raise
-        except (MutagenError, ValueError):
-            self.index.finish_artworks([(entry.token, None)])
-            return
-        try:
-            self.index.stage_artwork(entry.token, revision)
-        except SQLAlchemyError:
-            entry.staged_artwork.unlink(missing_ok=True)
-            raise
-        # No await between publishing the replacement and updating the index.
-        self.publish(entry, revision)
+        if cover is not None:
+            save_cover(entry, cover)
+        fixed_size = current.st_size if revision == entry.pending_artwork else None
+        self.index.finish_artworks([(entry.token, fixed_size)])
+        staged.unlink(missing_ok=True)
 
     async def run(self) -> None:
         while True:
