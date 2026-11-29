@@ -17,7 +17,6 @@ from mutagen.oggopus import OggOpus
 from mutagen.oggspeex import OggSpeex
 from mutagen.oggvorbis import OggVorbis
 from mutagen.wave import WAVE
-
 from sqlalchemy.exc import SQLAlchemyError
 
 from index import Entry, Index, file_revision
@@ -173,7 +172,6 @@ class Artwork:
         if (
             entry.track.extension in EMBED_FORMATS
             and not entry.artwork_checked
-            and not entry.legacy_stream.is_file()
             and entry.token not in self.queued
         ):
             self.queued.add(entry.token)
@@ -181,24 +179,20 @@ class Artwork:
 
     async def add_cover(self, token: str) -> None:
         entry = self.index.by_token(token)
-        if entry is None or entry.artwork_checked or entry.legacy_stream.is_file():
+        if entry is None or not entry.complete or entry.artwork_checked:
             return
         try:
             current = entry.path.stat()
         except FileNotFoundError:
             return
         revision = file_revision(current)
-        if current.st_size != entry.size and revision != entry.pending_artwork:
+        if current.st_size != entry.size:
             return
 
-        staged = entry.staged_artwork
-        image_path = (
-            staged if entry.pending_artwork and staged.is_file() else entry.path
-        )
         cover = None
         if not any(entry.cover_path(ext).is_file() for ext in IMAGE_SUFFIXES):
             cover = await asyncio.to_thread(
-                embedded_cover, image_path, entry.track.extension
+                embedded_cover, entry.path, entry.track.extension
             )
             if cover is None:
                 cover = await fetch_cover(self.client, cover_urls(entry))
@@ -209,9 +203,7 @@ class Artwork:
             return
         if cover is not None:
             save_cover(entry, cover)
-        fixed_size = current.st_size if revision == entry.pending_artwork else None
-        self.index.finish_artworks([(entry.token, fixed_size)])
-        staged.unlink(missing_ok=True)
+        self.index.finish_artwork(entry.token)
 
     async def run(self) -> None:
         while True:

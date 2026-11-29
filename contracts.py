@@ -2,7 +2,6 @@ from typing import Annotated, Literal, NotRequired, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-
 SongPlatform = Literal["qq", "netease"]
 
 

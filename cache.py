@@ -10,8 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from artwork import Artwork
 from config import Config
 from contracts import SongPlatform
-from download_views import DownloadViews
-from index import Entry, Index, file_revision
+from index import Entry, Index
 from media import (
     CONTENT_RANGE,
     EMBED_FORMATS,
@@ -216,7 +215,6 @@ class Library:
         self.slots = asyncio.Semaphore(8)
         self.assets: dict[str, Asset] = {}
         self.resolving: dict[tuple[SongPlatform, str], asyncio.Task[Entry | None]] = {}
-        self.download_views = DownloadViews(config.data_dir)
         self.artwork = Artwork(client, self.index)
         for entry in self.index.completed():
             self.artwork.enqueue(entry)
@@ -240,36 +238,18 @@ class Library:
             return True
 
     def complete_file(self, entry: Entry) -> Entry | None:
-        if entry.pending_artwork is not None:
-            try:
-                stat = entry.path.stat()
-            except FileNotFoundError:
-                return None
-            if file_revision(stat) == entry.pending_artwork and (
-                stat.st_size != entry.size or not entry.artwork_changed
-            ):
-                # An older release already replaced the archive before updating SQLite.
-                self.index.reconcile_artwork_size(entry.token, stat.st_size)
-                entry = replace(
-                    entry,
-                    size=stat.st_size,
-                    etag=None,
-                    artwork_changed=True,
-                )
-        candidate = replace(entry, complete=True)
         try:
-            if (
-                not candidate.path.is_file()
-                or candidate.playback_path.stat().st_size != entry.size
-            ):
+            if not entry.path.is_file() or entry.path.stat().st_size != entry.size:
                 return None
         except FileNotFoundError:
             return None
-        if not entry.complete:
-            if self.index.spans(entry.token) != [(0, entry.size)]:
-                return None
-            self.index.finish(entry)
-            self.artwork.enqueue(candidate)
+        if entry.complete:
+            return entry
+        if self.index.spans(entry.token) != [(0, entry.size)]:
+            return None
+        candidate = replace(entry, complete=True)
+        self.index.finish(candidate)
+        self.artwork.enqueue(candidate)
         return candidate
 
     async def prepare(
@@ -404,5 +384,4 @@ class Library:
 
     async def close(self) -> None:
         await self.stop_cache_workers()
-        await self.download_views.close()
         self.index.close()

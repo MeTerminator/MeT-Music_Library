@@ -11,7 +11,9 @@ from contracts import SongPlatform
 UPSTREAM_URL = "https://music.met6.top:444/api/web/song/url/v1"
 CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)", re.ASCII)
 INVALID_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
-DEVICE_NAME = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", re.I)
+DEVICE_NAME = re.compile(
+    r"^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", re.IGNORECASE
+)
 
 # Display labels match the download page for the qualities available from v1.
 QQ_LABELS = {

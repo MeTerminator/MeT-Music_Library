@@ -1,6 +1,6 @@
 # MeT-Music Library
 
-MeT-Music 的外置曲库。服务按平台和歌曲 ID 查询本地缓存，缺少可用文件时从固定的 v1 地址 `https://music.met6.top:444/api/web/song/url/v1` 重新取链并下载。
+MeT-Music 的外置曲库。服务按平台和歌曲 ID 查询本地缓存，缺少可用文件时会从 MeT-Music 下载。
 
 ## 配置和启动
 
@@ -67,22 +67,4 @@ uv run --locked python main.py
 
 Library 保存上游返回的原始音频字节，封面另存到音频所在目录，文件名省略音质，例如 `歌曲名 - 歌手 [无损 FLAC].flac` 对应 `歌曲名 - 歌手.jpg`。后缀根据图片内容选择。已有上游内嵌封面时优先提取图片，音频保持原样。QQ 音乐优先使用专辑 `pmid` 查找封面，网易云音乐使用 v1 返回的专辑图片地址。找不到可用封面的结果会记入 SQLite，重启后也不会重复请求。
 
-下载中返回带 `?v=downloading` 的地址，下载完成后返回无参数的地址。两种链接读取同一份原始音频，封面单独处理时不会改变 Range 偏移或 ETag。服务也会回收旧版本留下的 `.downloading` 临时链接。
-
-维护脚本位于 `scripts/`，请在项目根目录运行。对于以前写入过封面的歌曲，使用以下命令分离封面。先准备并校验编码音频，再停止 Library 应用迁移。FLAC 和 MP3 直接按字节校验，其他受支持容器使用 FFmpeg 校验音频流。此操作保留音频帧，不重新编码。
-
-```sh
-uv run --locked python -m scripts.separate_artwork prepare data/cover-separation.json
-uv run --locked python -m scripts.separate_artwork apply data/cover-separation.json
-```
-
-### 清理旧版播放副本
-
-旧版留下的 `.streams` 可以通过迁移命令清理。需要安装 FFmpeg。验证可以在服务运行时执行，应用迁移前先停止 Library。
-
-```sh
-uv run --locked python -m scripts.migrate_streams verify data/streams-migration.json
-uv run --locked python -m scripts.migrate_streams apply data/streams-migration.json
-```
-
-迁移会比较每对文件的音频数据，先更新 SQLite 中的归档长度，再移除通过校验的原始副本。校验失败的文件会保留。
+下载中和归档后使用同一条音频链接。下载完成时，Library 将 `.part` 重命名为正式音频文件，保持原始字节、Range 偏移和 ETag。

@@ -1,7 +1,7 @@
 import json
 import sqlite3
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from datetime import date
 from os import stat_result
@@ -44,8 +44,6 @@ class Entry:
     content_type: str
     complete: bool
     artwork_checked: bool = False
-    artwork_changed: bool = False
-    pending_artwork: str | None = None
 
     def cover_path(self, extension: str) -> Path:
         stem = self.track.cover_stem(self.path.stem)
@@ -56,20 +54,8 @@ class Entry:
         return self.path.with_name(self.path.name + ".part")
 
     @property
-    def staged_artwork(self) -> Path:
-        return self.path.with_name(f".artwork-{self.token}.part")
-
-    @property
-    def legacy_stream(self) -> Path:
-        return self.path.parent.parent / ".streams" / self.token
-
-    @property
     def playback_path(self) -> Path:
-        if not self.complete:
-            return self.partial_path
-        if not self.artwork_checked and self.legacy_stream.is_file():
-            return self.legacy_stream
-        return self.path
+        return self.path if self.complete else self.partial_path
 
 
 class Base(DeclarativeBase):
@@ -167,8 +153,6 @@ class Index:
             bool(row.complete),
             artwork_checked=row.artwork is not None
             and row.artwork.pending_revision is None,
-            artwork_changed=bool(row.artwork and row.artwork.changed),
-            pending_artwork=row.artwork.pending_revision if row.artwork else None,
         )
 
     def lookup(self, platform: str, mid: str, quality: str) -> Entry | None:
@@ -282,33 +266,12 @@ class Index:
             row.complete = 1
             row.spans.clear()
 
-    def stage_artworks(self, updates: Iterable[tuple[str, str]]) -> None:
-        with self.sessions.begin() as session, session.no_autoflush:
-            for token, revision in updates:
-                row = session.get_one(AudioRecord, token)
-                if row.artwork is None:
-                    row.artwork = ArtworkRecord(pending_revision=revision)
-                else:
-                    row.artwork.pending_revision = revision
-
-    def reconcile_artwork_size(self, token: str, size: int) -> None:
+    def finish_artwork(self, token: str) -> None:
         with self.sessions.begin() as session:
             row = session.get_one(AudioRecord, token)
-            row.size = size
-            row.etag = None
-            row.artwork.changed = True
-
-    def finish_artworks(self, updates: Iterable[tuple[str, int | None]]) -> None:
-        with self.sessions.begin() as session, session.no_autoflush:
-            for token, archived_size in updates:
-                row = session.get_one(AudioRecord, token)
-                if row.artwork is None:
-                    row.artwork = ArtworkRecord()
-                row.artwork.pending_revision = None
-                if archived_size is not None:
-                    row.size = archived_size
-                    row.etag = None
-                    row.artwork.changed = True
+            if row.artwork is None:
+                row.artwork = ArtworkRecord()
+            row.artwork.pending_revision = None
 
     def recovery_track(
         self, token: str, extension: str

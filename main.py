@@ -16,7 +16,7 @@ from contracts import PlaybackRequest, PlaybackResponse
 from index import Entry, file_revision
 from media import SourceError
 
-BYTE_RANGE = re.compile(r"bytes=([0-9]{0,19})-([0-9]{0,19})", re.I)
+BYTE_RANGE = re.compile(r"bytes=([0-9]{0,19})-([0-9]{0,19})", re.IGNORECASE)
 
 
 def select_range(value: str | None, size: int) -> tuple[int, int, bool]:
@@ -71,12 +71,9 @@ def create_app(
     routes = APIRouter(prefix=config.prefix)
 
     def audio_url(request: Request, entry: Entry) -> URL:
-        url = request.url_for(
+        return request.url_for(
             "library_audio", token=entry.token, extension=entry.track.extension
         )
-        if not entry.complete:
-            url = url.include_query_params(v="downloading")
-        return url
 
     def recovery_redirect(request: Request, entry: Entry) -> Response:
         url = audio_url(request, entry).include_query_params(reload="1")
@@ -141,22 +138,6 @@ def create_app(
             raise HTTPException(404, "Audio not found")
         entry, asset = resource
         path = entry.playback_path
-        version = request.query_params.get("v")
-        if version is None and not entry.complete:
-            raise HTTPException(404, "Archived audio not ready")
-        if version is not None:
-            try:
-                original = library.download_views.get(token)
-                if original is None and version == "downloading":
-                    if entry.artwork_changed:
-                        return recovery_redirect(request, entry)
-                if original is not None and (
-                    version == "downloading"
-                    or version == file_revision(original.stat())
-                ):
-                    path = original
-            except FileNotFoundError as error:
-                raise HTTPException(404, "Audio not found") from error
         try:
             stat = path.stat()
         except FileNotFoundError as error:
@@ -164,11 +145,7 @@ def create_app(
         revision = file_revision(stat)
         size = entry.size if asset else stat.st_size
         etag = f'"{token}-{revision}"'
-        stale = request.query_params.get("reload") == "1" or version not in (
-            None,
-            "downloading",
-            revision,
-        )
+        stale = request.query_params.get("reload") == "1"
         headers = {
             "Accept-Ranges": "bytes",
             "Cache-Control": "private, no-store",
@@ -191,7 +168,7 @@ def create_app(
         if request.method == "HEAD":
             return Response(status_code=status, headers=headers)
 
-        # Keep one open inode for the entire response, even if the archive path is replaced during maintenance.
+        # Keep the file open while a partial download is renamed to its archive path.
         try:
             file = path.open("rb")
         except FileNotFoundError as error:
