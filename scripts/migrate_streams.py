@@ -18,9 +18,28 @@ def fingerprint(path: Path) -> list[int]:
 
 def audio_digest(path: Path) -> str:
     result = subprocess.run(
-        ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(path),
-         "-map", "0:a:0", "-c:a", "copy", "-f", "hash", "-hash", "SHA256", "-"],
-        capture_output=True, text=True, check=True, timeout=120,
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-i",
+            str(path),
+            "-map",
+            "0:a:0",
+            "-c:a",
+            "copy",
+            "-f",
+            "hash",
+            "-hash",
+            "SHA256",
+            "-",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
     )
     digest = result.stdout.strip().removeprefix("SHA256=")
     if len(digest) != hashlib.sha256().digest_size * 2:
@@ -34,7 +53,9 @@ def verify_pair(pair: tuple[str, Path, Path]) -> dict:
     old_stat, new_stat = fingerprint(original), fingerprint(archive)
     if old_stat[2] < 1 or new_stat[2] < 1:
         raise ValueError("empty audio file")
-    if not original.samefile(archive) and audio_digest(original) != audio_digest(archive):
+    if not original.samefile(archive) and audio_digest(original) != audio_digest(
+        archive
+    ):
         raise ValueError("audio packet hashes differ")
     if old_stat != fingerprint(original) or new_stat != fingerprint(archive):
         raise ValueError("file changed while verifying")
@@ -50,8 +71,12 @@ def verify(index: Index, manifest: Path, workers: int) -> int:
     for original in sorted(root.iterdir()) if root.is_dir() else ():
         entry = index.by_token(original.name)
         if (
-            not original.is_file() or original.is_symlink() or entry is None
-            or not entry.complete or entry.path.is_symlink() or not entry.path.is_file()
+            not original.is_file()
+            or original.is_symlink()
+            or entry is None
+            or not entry.complete
+            or entry.path.is_symlink()
+            or not entry.path.is_file()
             or not entry.path.resolve().is_relative_to(index.root.resolve())
         ):
             failures.append(original.name)
@@ -61,7 +86,9 @@ def verify(index: Index, manifest: Path, workers: int) -> int:
     verified = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(verify_pair, pair) for pair in pairs]
-        for number, (pair, result) in enumerate(zip(pairs, futures, strict=True), start=1):
+        for number, (pair, result) in enumerate(
+            zip(pairs, futures, strict=True), start=1
+        ):
             try:
                 verified.append(result.result())
             except (OSError, subprocess.SubprocessError, ValueError) as error:
@@ -70,10 +97,18 @@ def verify(index: Index, manifest: Path, workers: int) -> int:
             if number % 100 == 0:
                 print(f"Checked {number}/{len(pairs)} pairs", flush=True)
 
-    manifest.write_text(json.dumps({
-        "root": str(index.root.resolve()), "verified": verified, "retained": failures,
-    }), encoding="utf-8")
-    print(f"Verified {len(verified)} pairs; retained {len(failures)} unverified files", flush=True)
+    manifest.write_text(
+        json.dumps({
+            "root": str(index.root.resolve()),
+            "verified": verified,
+            "retained": failures,
+        }),
+        encoding="utf-8",
+    )
+    print(
+        f"Verified {len(verified)} pairs; retained {len(failures)} unverified files",
+        flush=True,
+    )
     return int(bool(failures))
 
 
@@ -88,7 +123,9 @@ def apply(index: Index, manifest: Path) -> int:
     for pair in data["verified"]:
         entry = index.by_token(pair["token"])
         if (
-            entry is None or not entry.complete or entry.path.is_symlink()
+            entry is None
+            or not entry.complete
+            or entry.path.is_symlink()
             or not entry.path.resolve().is_relative_to(index.root.resolve())
         ):
             raise ValueError(f"missing or invalid archive for {pair['token']}")
@@ -96,7 +133,8 @@ def apply(index: Index, manifest: Path) -> int:
         if not source.exists() and entry.artwork_checked:
             continue
         if (
-            source.is_symlink() or not source.is_file()
+            source.is_symlink()
+            or not source.is_file()
             or fingerprint(source) != pair["original"]
             or fingerprint(entry.path) != pair["archive"]
         ):
@@ -112,7 +150,10 @@ def apply(index: Index, manifest: Path) -> int:
         source.unlink()
     if root.is_dir() and not any(root.iterdir()):
         root.rmdir()
-    print(f"Removed {len(candidates)} verified originals; released {released} bytes", flush=True)
+    print(
+        f"Removed {len(candidates)} verified originals; released {released} bytes",
+        flush=True,
+    )
     return int(bool(data["retained"]))
 
 

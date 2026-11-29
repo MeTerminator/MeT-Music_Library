@@ -151,7 +151,8 @@ def create_app(
                     if entry.artwork_changed:
                         return recovery_redirect(request, entry)
                 if original is not None and (
-                    version == "downloading" or version == file_revision(original.stat())
+                    version == "downloading"
+                    or version == file_revision(original.stat())
                 ):
                     path = original
             except FileNotFoundError as error:
@@ -163,9 +164,10 @@ def create_app(
         revision = file_revision(stat)
         size = entry.size if asset else stat.st_size
         etag = f'"{token}-{revision}"'
-        stale = (
-            request.query_params.get("reload") == "1"
-            or version not in (None, "downloading", revision)
+        stale = request.query_params.get("reload") == "1" or version not in (
+            None,
+            "downloading",
+            revision,
         )
         headers = {
             "Accept-Ranges": "bytes",

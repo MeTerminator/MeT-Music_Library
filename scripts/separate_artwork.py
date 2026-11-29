@@ -24,7 +24,7 @@ from mutagen.wave import WAVE
 from artwork import embedded_cover, save_cover
 from config import Config
 from index import Index, file_revision
-from migrate_streams import fingerprint
+from .migrate_streams import fingerprint
 
 CHUNK = 1024 * 1024
 RAW_FORMATS = {"flac", "mp3", "mpeg"}
@@ -65,9 +65,28 @@ def skip_id3(file):
 def payload_digest(path, extension):
     if extension not in RAW_FORMATS:
         result = subprocess.run(
-            ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(path),
-             "-map", "0:a", "-c:a", "copy", "-f", "streamhash", "-hash", "sha256", "-"],
-            capture_output=True, text=True, check=True, timeout=120,
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-xerror",
+                "-i",
+                str(path),
+                "-map",
+                "0:a",
+                "-c:a",
+                "copy",
+                "-f",
+                "streamhash",
+                "-hash",
+                "sha256",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=120,
         )
         digest = result.stdout.strip()
         if not digest:
@@ -133,8 +152,12 @@ def split_audio(entry, target):
                     del tags[picture.HashKey]
             if tags or tags.unknown_frames:
                 metadata = BytesIO()
-                tags.save(metadata, v1=0, v2_version=3 if tags.version[1] == 3 else 4,
-                          padding=lambda _: 0)
+                tags.save(
+                    metadata,
+                    v1=0,
+                    v2_version=3 if tags.version[1] == 3 else 4,
+                    padding=lambda _: 0,
+                )
                 output.write(metadata.getbuffer())
             skip_id3(source)
         while block := source.read(CHUNK):
@@ -161,7 +184,10 @@ def prepare_file(entry):
         retained = entry.path.parent.parent / ".downloading" / entry.token
         exact = False
         try:
-            if retained.is_file() and embedded_cover(retained, entry.track.extension) is None:
+            if (
+                retained.is_file()
+                and embedded_cover(retained, entry.track.extension) is None
+            ):
                 expected = payload_digest(entry.path, entry.track.extension)
                 if payload_digest(retained, entry.track.extension) == expected:
                     os.link(retained, target)
@@ -183,9 +209,14 @@ def prepare_file(entry):
         sidecar = save_cover(entry, cover)
         if sidecar.read_bytes() != cover.data:
             raise ValueError("existing sidecar has different bytes")
-        return {"token": entry.token, "original": original, "archive": fingerprint(target),
-                "cover": sidecar.name, "cover_digest": hashlib.sha256(cover.data).hexdigest(),
-                "exact": exact}
+        return {
+            "token": entry.token,
+            "original": original,
+            "archive": fingerprint(target),
+            "cover": sidecar.name,
+            "cover_digest": hashlib.sha256(cover.data).hexdigest(),
+            "exact": exact,
+        }
     except BaseException:
         target.unlink(missing_ok=True)
         raise
@@ -199,7 +230,9 @@ def prepare(index, manifest, workers, resume=False):
             raise ValueError("manifest belongs to another data directory")
         ready = previous["ready"]
     already_staged = {item["token"] for item in ready}
-    entries = [entry for entry in index.completed() if entry.token not in already_staged]
+    entries = [
+        entry for entry in index.completed() if entry.token not in already_staged
+    ]
     failed = []
     total = len(entries) + len(ready)
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -209,16 +242,29 @@ def prepare(index, manifest, workers, resume=False):
                 result = job.result()
                 if result is not None:
                     ready.append(result)
-            except (MutagenError, OSError, ValueError, subprocess.SubprocessError) as error:
+            except (
+                MutagenError,
+                OSError,
+                ValueError,
+                subprocess.SubprocessError,
+            ) as error:
                 failed.append(entry.token)
                 print(f"Kept original {entry.token}: {error}", flush=True)
             if number % 100 == 0:
                 print(f"Scanned {number}/{len(entries)}", flush=True)
-    manifest.write_text(json.dumps({"root": str(index.root.resolve()), "ready": ready,
-                                   "failed": failed}), encoding="utf-8")
-    print(f"Ready {len(ready)}, exact originals {sum(item['exact'] for item in ready)}, "
-          f"without a front cover {total - len(ready) - len(failed)}, failed {len(failed)}",
-          flush=True)
+    manifest.write_text(
+        json.dumps({
+            "root": str(index.root.resolve()),
+            "ready": ready,
+            "failed": failed,
+        }),
+        encoding="utf-8",
+    )
+    print(
+        f"Ready {len(ready)}, exact originals {sum(item['exact'] for item in ready)}, "
+        f"without a front cover {total - len(ready) - len(failed)}, failed {len(failed)}",
+        flush=True,
+    )
     return int(bool(failed))
 
 
@@ -238,27 +284,35 @@ def apply(index, manifest):
         current_stat = fingerprint(entry.path)
         if current_stat == item["archive"]:
             jobs.append((entry, None))
-        elif current_stat == item["original"] and fingerprint(target) == item["archive"]:
+        elif (
+            current_stat == item["original"] and fingerprint(target) == item["archive"]
+        ):
             jobs.append((entry, target))
         else:
             raise ValueError(f"the audio changed: {entry.token}")
 
     index.stage_artworks(
         (entry.token, file_revision(target.stat()))
-        for entry, target in jobs if target is not None
+        for entry, target in jobs
+        if target is not None
     )
     for entry, target in jobs:
         if target is not None:
             target.replace(entry.path)
     if hasattr(os, "O_DIRECTORY"):
-        for directory in {entry.path.parent for entry, target in jobs if target is not None}:
+        for directory in {
+            entry.path.parent for entry, target in jobs if target is not None
+        }:
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(fd)
             finally:
                 os.close(fd)
     index.finish_artworks((entry.token, entry.path.stat().st_size) for entry, _ in jobs)
-    print(f"Separated {len(jobs)} archives, retained {len(plan['failed'])} unverified originals", flush=True)
+    print(
+        f"Separated {len(jobs)} archives, retained {len(plan['failed'])} unverified originals",
+        flush=True,
+    )
     return int(bool(plan["failed"]))
 
 

@@ -112,8 +112,11 @@ def embedded_cover(path: Path, extension: str) -> Cover | None:
             pictures = FLAC(path).pictures
         elif extension in {"m4a", "mp4", "m4b"}:
             return next(
-                (cover for data in (MP4(path).tags or {}).get("covr", [])
-                 if (cover := image_cover(bytes(data))) is not None),
+                (
+                    cover
+                    for data in (MP4(path).tags or {}).get("covr", [])
+                    if (cover := image_cover(bytes(data))) is not None
+                ),
                 None,
             )
         elif extension in {"wav", "wave"}:
@@ -128,9 +131,12 @@ def embedded_cover(path: Path, extension: str) -> Cover | None:
                 except (MutagenError, ValueError):
                     continue
         return next(
-            (cover for picture in pictures
-             if picture.type == PictureType.COVER_FRONT
-             and (cover := image_cover(bytes(picture.data))) is not None),
+            (
+                cover
+                for picture in pictures
+                if picture.type == PictureType.COVER_FRONT
+                and (cover := image_cover(bytes(picture.data))) is not None
+            ),
             None,
         )
     except MutagenError:
@@ -186,13 +192,20 @@ class Artwork:
             return
 
         staged = entry.staged_artwork
-        image_path = staged if entry.pending_artwork and staged.is_file() else entry.path
+        image_path = (
+            staged if entry.pending_artwork and staged.is_file() else entry.path
+        )
         cover = None
         if not any(entry.cover_path(ext).is_file() for ext in IMAGE_SUFFIXES):
-            cover = await asyncio.to_thread(embedded_cover, image_path, entry.track.extension)
+            cover = await asyncio.to_thread(
+                embedded_cover, image_path, entry.track.extension
+            )
             if cover is None:
                 cover = await fetch_cover(self.client, cover_urls(entry))
-        if self.index.by_token(token) is None or file_revision(entry.path.stat()) != revision:
+        if (
+            self.index.by_token(token) is None
+            or file_revision(entry.path.stat()) != revision
+        ):
             return
         if cover is not None:
             save_cover(entry, cover)

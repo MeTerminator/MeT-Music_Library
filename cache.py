@@ -245,14 +245,16 @@ class Library:
                 stat = entry.path.stat()
             except FileNotFoundError:
                 return None
-            if (
-                file_revision(stat) == entry.pending_artwork
-                and (stat.st_size != entry.size or not entry.artwork_changed)
+            if file_revision(stat) == entry.pending_artwork and (
+                stat.st_size != entry.size or not entry.artwork_changed
             ):
                 # An older release already replaced the archive before updating SQLite.
                 self.index.reconcile_artwork_size(entry.token, stat.st_size)
                 entry = replace(
-                    entry, size=stat.st_size, etag=None, artwork_changed=True,
+                    entry,
+                    size=stat.st_size,
+                    etag=None,
+                    artwork_changed=True,
                 )
         candidate = replace(entry, complete=True)
         try:

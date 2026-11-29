@@ -10,9 +10,10 @@ class PlaybackRequest(BaseModel):
     # The deployed UI sends a wider request body. Only the ID and platform are used.
     model_config = ConfigDict(strict=True, extra="ignore")
 
-    id: Annotated[str, Field(pattern=r"^[A-Za-z0-9]{1,64}$")] | Annotated[
-        int, Field(ge=0, lt=10**64)
-    ]
+    id: (
+        Annotated[str, Field(pattern=r"^[A-Za-z0-9]{1,64}$")]
+        | Annotated[int, Field(ge=0, lt=10**64)]
+    )
     platform: SongPlatform
 
     @model_validator(mode="after")

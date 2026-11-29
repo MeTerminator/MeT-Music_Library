@@ -197,8 +197,10 @@ class Index:
         track = source.track
         folder = self.root / date.today().isoformat()
         folder.mkdir(exist_ok=True)
-        existing = {Path(path.name.removesuffix(".part")).stem.casefold()
-                    for path in folder.iterdir()}
+        existing = {
+            Path(path.name.removesuffix(".part")).stem.casefold()
+            for path in folder.iterdir()
+        }
         number = 1
         entry = None
         try:
