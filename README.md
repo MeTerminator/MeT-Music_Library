@@ -15,11 +15,14 @@ uv run --locked python main.py
 | ------------------- | ------- | --------------------------------------------------------------------------------- |
 | `port`              | `8765`  | 本机 HTTP 监听端口                                                                |
 | `prefix`            | `""`    | 同时加在播放查询和音频地址前的路径前缀                                            |
+| `site_url`          | `null`  | 返回音频链接时使用的公开基址。省略或设为 `null` 时使用请求地址                     |
 | `quality`           | `hires` | Library 请求的音质。QQ 的 `hires` 转为 `rs`，网易云使用 `hires`                   |
 | `realtime_playback` | `true`  | 是否允许从正在下载的文件播放                                                      |
 | `data_dir`          | `data`  | SQLite 和音频所在目录。相对路径以配置文件所在目录为基准，也可设为绝对路径 `/data` |
 
 在「全局设置 → 本地曲库」启用功能，填写默认地址 `http://127.0.0.1:8765/playback`。如果配置 `"prefix": "/library"`，则查询路径为 `/library/playback`，返回的音频链接以 `/library/audio/` 开头。
+
+例如配置 `"site_url": "https://library.example.net:444"` 和 `"prefix": "music"`，返回的音频链接以 `https://library.example.net:444/music/audio/` 开头。`site_url` 可以包含反向代理额外挂载的路径，服务会在基址之后加上 `prefix` 和音频路径。
 
 服务监听 `127.0.0.1`，同一数据目录应由一个服务进程管理。交互文档位于 `/docs`，机器可读契约位于 `/openapi.json`。
 

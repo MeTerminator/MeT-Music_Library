@@ -1,6 +1,7 @@
 {
   "port": 8765,
   "prefix": "",
+  "site_url": null,
   "quality": "hires",
   "realtime_playback": true,
   "data_dir": "data"

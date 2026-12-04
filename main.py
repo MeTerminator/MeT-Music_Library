@@ -71,9 +71,11 @@ def create_app(
     routes = APIRouter(prefix=config.prefix)
 
     def audio_url(request: Request, entry: Entry) -> URL:
-        return request.url_for(
-            "library_audio", token=entry.token, extension=entry.track.extension
-        )
+        params = {"token": entry.token, "extension": entry.track.extension}
+        if config.site_url is None:
+            return request.url_for("library_audio", **params)
+        path = app.url_path_for("library_audio", **params)
+        return URL(f"{str(config.site_url).rstrip('/')}{path}")
 
     def recovery_redirect(request: Request, entry: Entry) -> Response:
         url = audio_url(request, entry).include_query_params(reload="1")
