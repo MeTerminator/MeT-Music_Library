@@ -25,7 +25,7 @@ QQ_LABELS = {
     "Q360V1": "臻品全景声",
     "Q360V2": "臻品全景声 5.1",
     "Q360V3": "臻品全景声 7.1.4",
-    "Q360V4": "臻品全景声 3.0",
+    "Q360V4": "臻品全景声 4.0",
     "DTSX": "DTS:X",
     "DTS": "DTS 旧版",
     "DA": "杜比全景声 AC4",
@@ -181,6 +181,8 @@ async def resolve_source(
     }
     if platform == "qq":
         params["codecs"] = "mp3,aac,flac,ogg"
+        if level == "q360v4":
+            params["codecs"] += ",vorbis-16ch"
     response = await client.get(UPSTREAM_URL, params=params)
     response.raise_for_status()
     body = response.json()

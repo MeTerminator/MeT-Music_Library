@@ -44,6 +44,8 @@ uv run --locked python main.py
 
 `id` 和 `platform` 均为必填字段。`platform` 使用 `qq` 或 `netease`，`id` 接受字符串或整数，网易云歌曲 ID 为数字。Library 根据明确指定的平台查询缓存和请求 v1。现有 UI 传入的其他字段会被忽略，音质仍以 Library 配置为准。缺少字段或值无效时返回 HTTP 422。
 
+将 `quality` 设为 `q360v4` 时，Library 会向支持 4.0 的后端请求 16 声道 Ogg Vorbis 原始文件。播放设备需要支持对应声道布局。上游降级时，文件名记录实际返回的音质。
+
 可播放时返回 HTTP 200 和本地音频地址，音质字段反映 v1 实际返回的文件。
 
 ```json
